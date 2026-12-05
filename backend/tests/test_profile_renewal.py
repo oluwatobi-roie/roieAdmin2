@@ -343,9 +343,9 @@ class ProfileRenewalTests(unittest.TestCase):
         self.assertEqual(self.extend({**payload, "request_key": "reuse"}).status_code, 409)
         self.put.assert_called_once()
 
-    def test_missing_unlinked_and_duplicate_renewal_vehicles_do_not_reduce_quantity(self):
+    def test_missing_and_unlinked_renewal_vehicles_do_not_reduce_quantity(self):
         invoice = self.issued()
-        for device in (None, invoice["entries"][0]["device"], {"id": 999, "name": "Gone", "imei": "999"}):
+        for device in (None, {"id": 999, "name": "Gone", "imei": "999"}):
             with self.subTest(device=device):
                 changed = copy.deepcopy(invoice)
                 changed["entries"][1]["device"] = device
@@ -354,6 +354,113 @@ class ProfileRenewalTests(unittest.TestCase):
                 self.assertEqual(self.options().json["invoices"], [])
                 self.assertEqual(self.extend({**self.extension_body(invoice), "device_ids": [10]}).status_code, 409)
         self.put.assert_not_called()
+
+    def issued_coverage(self, coverage, pay=True, key="multi-year"):
+        self.payload["request_key"] = key
+        self.payload["entries"] = [{"category": "renewal", "total": "15000",
+            "device_ids": [device_id], "activity": f"Annual subscription {year + 1}"}
+            for device_id, years in coverage.items() for year in range(years)]
+        invoice = self.create()
+        invoice = self.post(f"invoices/{invoice['id']}/finalize", {"revision": invoice["revision"]}).json
+        if pay:
+            response = self.post(f"invoices/{invoice['id']}/payments", {"revision": invoice["revision"],
+                "request_key": "payment-" + key, "amount": str(15000 * sum(coverage.values())),
+                "method": "bank_transfer", "paid_on": "2020-01-01", "reference": "MULTI-YEAR", "proof": screenshot()})
+            self.assertEqual(response.status_code, 200, response.json)
+            invoice = response.json
+        return invoice
+
+    def test_two_annual_items_for_one_vehicle_extend_two_years_once(self):
+        self.session_response.json.return_value = {"id": 1123, "name": "Staff", "administrator": False}
+        invoice = self.issued_coverage({10: 2})
+        option = self.options().json["invoices"][0]
+        self.assertEqual(option["renewal_years"], 2)
+        self.assertEqual(option["renewal_quantity"], 2)
+        self.assertEqual(len(option["devices"]), 1)
+        self.assertEqual(option["proposed_expiration_time"], "2022-02-28T12:34:56.000Z")
+        payload = {**self.extension_body(invoice), "device_ids": [10], "renewal_years": 99}
+        result = self.extend(payload)
+        self.assertEqual(result.status_code, 200, result.json)
+        operation = result.json["extension"]
+        self.assertEqual(operation["renewal_years"], 2)  # Derived on server, never caller-supplied.
+        self.assertEqual(operation["vehicle_quantity"], 1)
+        self.assertEqual(operation["renewal_quantity"], 2)
+        self.assertEqual(operation["expiration_time"], option["proposed_expiration_time"])
+        self.assertEqual(operation["devices"][0]["entry_ids"], [entry["id"] for entry in invoice["entries"]])
+        saved = self.client.get(f"/finance/invoices/{invoice['id']}").json
+        self.assertEqual(saved["entries"], invoice["entries"])
+        self.assertEqual(saved["number"], invoice["number"])
+        self.assertEqual(saved["events"][-1]["renewal_years"], 2)
+        self.assertEqual(self.extend(payload).json["extension"], operation)
+        self.assertEqual(self.extend({**payload, "request_key": "again"}).status_code, 409)
+        self.assertEqual(self.options().json["invoices"], [])
+        self.put.assert_called_once()
+
+    def test_multi_vehicle_years_are_per_vehicle_not_total_items(self):
+        invoice = self.issued_coverage({10: 3, 11: 3})
+        option = self.options().json["invoices"][0]
+        self.assertEqual(option["renewal_years"], 3)
+        self.assertEqual(option["renewal_quantity"], 6)
+        self.assertEqual(len(option["devices"]), 2)
+        payload = self.extension_body(invoice)
+        self.assertEqual(self.extend({**payload, "device_ids": [10]}).status_code, 409)
+        response = self.extend(payload)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["extension"]["expiration_time"], "2023-02-28T12:34:56.000Z")
+
+    def test_unequal_years_have_visible_reason_and_cannot_change_shared_expiry(self):
+        invoice = self.issued_coverage({10: 2, 11: 1})
+        options = self.options().json
+        self.assertEqual(options["invoices"], [])
+        self.assertEqual(options["ineligible_invoices"][0]["id"], invoice["id"])
+        self.assertIn("different numbers", options["ineligible_invoices"][0]["reason"])
+        response = self.extend(self.extension_body(invoice))
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("shared expiry", response.json["error"])
+        self.put.assert_not_called()
+
+    def test_multi_year_requires_full_payment_and_valid_entry_audit_ids(self):
+        invoice = self.issued_coverage({10: 2}, pay=False)
+        payload = {**self.extension_body(invoice), "device_ids": [10]}
+        self.assertEqual(self.options().json["invoices"], [])
+        self.assertIn("full payment", self.options().json["ineligible_invoices"][0]["reason"])
+        self.assertEqual(self.extend(payload).status_code, 409)
+        partial = self.post(f"invoices/{invoice['id']}/payments", {"revision": invoice["revision"],
+            "request_key": "partial-two-year", "amount": "15000", "method": "bank_transfer",
+            "paid_on": "2020-01-01", "reference": "PARTIAL", "proof": screenshot()}).json
+        self.assertEqual(self.extend({**payload, "revision": partial["revision"]}).status_code, 409)
+        paid = self.issued_coverage({10: 2}, key="paid-two-year")
+        with self.app.app_context(), ledger().transaction(write=True) as data:
+            entries = data["invoices"][paid["id"]]["entries"]
+            entries[1]["id"] = entries[0]["id"]
+        self.assertEqual(self.extend({**self.extension_body(paid), "device_ids": [10]}).status_code, 409)
+        self.put.assert_not_called()
+
+    def test_multi_year_pending_retry_keeps_target_and_checks_coverage(self):
+        invoice = self.issued_coverage({10: 2})
+        payload = {**self.extension_body(invoice), "device_ids": [10]}
+        self.put.side_effect = requests.Timeout()
+        response = self.extend(payload)
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json["extension"]["expiration_time"], "2022-02-28T12:34:56.000Z")
+        with self.app.app_context(), ledger().transaction(write=True) as data:
+            data["invoices"][invoice["id"]]["entries"][1]["id"] = "changed-entry"
+        self.assertEqual(self.extend(payload).status_code, 409)
+        self.put.assert_called_once()
+        with self.app.app_context(), ledger().transaction(write=True) as data:
+            data["invoices"][invoice["id"]]["entries"] = copy.deepcopy(invoice["entries"])
+        self.put.side_effect = self.remote_put
+        self.assertEqual(self.extend(payload).status_code, 200)
+        self.assertEqual(self.account["expirationTime"], "2022-02-28T12:34:56.000Z")
+        self.assertEqual(self.extend(payload).status_code, 200)
+        self.assertEqual(self.put.call_count, 2)
+
+    def test_multi_year_calendar_anniversary_and_bounds(self):
+        self.assertEqual(next_expiry("2020-02-29T12:34:56Z", 4), "2024-02-29T12:34:56.000Z")
+        self.assertEqual(next_expiry("2090-12-01T15:00:00+01:00", 2), "2092-12-01T14:00:00.000Z")
+        for years in (0, -1, True, "2", 8000):
+            with self.subTest(years=years), self.assertRaises(FinanceError):
+                next_expiry("2020-02-29T00:00:00Z", years)
 
     def test_service_credential_never_bypasses_staff_session_gate(self):
         invoice = self.issued()

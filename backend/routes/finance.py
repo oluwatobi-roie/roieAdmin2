@@ -18,7 +18,7 @@ from routes.devices.common import admin_user_list, exclude_users_list
 from services.finance import (CATEGORIES, FinanceError, Ledger, audit, calculate_tasks,
     check_revision, clean_customer, clean_phone, clean_text, finalize, get_invoice,
     invoice_view, invoice_totals, now, prepare_entries, record_payment, receipt_view, save_draft)
-from services.profile_renewal import account_lock, canonical_expiry, eligible_devices, next_expiry
+from services.profile_renewal import account_lock, canonical_expiry, eligible_devices, next_expiry, renewal_eligibility
 from services.payment_proof import prepare_proof, save_proof
 from services.finance_pdf import document_pdf
 from services.finance_mail import mailbox, smtp_settings, send_document
@@ -391,7 +391,7 @@ def renewal_options(user_id):
     user_record(user_id)
     account = renewal_account(user_id)
     devices = customer_devices(user_id)
-    invoices, history = [], []
+    invoices, history, ineligible = [], [], []
     with ledger().transaction() as data:
         for invoice in data["invoices"].values():
             if invoice["customer"].get("traccar_user_id") != user_id:
@@ -400,10 +400,21 @@ def renewal_options(user_id):
             if operation:
                 history.append(copy.deepcopy(operation))
                 continue
-            available = eligible_devices(invoice, user_id, devices)
+            available, issue = renewal_eligibility(invoice, user_id, devices)
+            target = None
             if available:
+                try:
+                    target = next_expiry(account.get("expirationTime"), available[0]["renewal_years"])
+                except FinanceError as exc:
+                    issue = str(exc)
+            if issue:
+                ineligible.append({"id": invoice["id"], "number": invoice["number"], "reason": issue})
+            elif available:
                 invoices.append({"id": invoice["id"], "number": invoice["number"],
-                    "revision": invoice["revision"], "devices": available})
+                    "revision": invoice["revision"], "devices": available,
+                    "renewal_years": available[0]["renewal_years"],
+                    "renewal_quantity": sum(len(device["entry_ids"]) for device in available),
+                    "proposed_expiration_time": target})
     reason = None
     try:
         proposed = next_expiry(account.get("expirationTime"))
@@ -411,7 +422,7 @@ def renewal_options(user_id):
         proposed, reason = None, str(exc)
     return jsonify(expiration_time=account.get("expirationTime"), proposed_expiration_time=proposed,
         disabled=bool(account.get("disabled")), unavailable_reason=reason,
-        invoices=invoices, history=sorted(history, key=lambda item: item["requested_at"], reverse=True))
+        invoices=invoices, ineligible_invoices=ineligible, history=sorted(history, key=lambda item: item["requested_at"], reverse=True))
 
 
 @finance_bp.post("/customers/<int:user_id>/extend-expiry")
@@ -455,17 +466,24 @@ def extend_profile_expiry(user_id):
             with store.transaction(write=True) as data:
                 invoice = get_invoice(data, invoice_id)
                 check_revision(invoice, payload)
-                available = {device["id"]: device for device in eligible_devices(invoice, user_id, customer_devices(user_id))}
+                coverage, issue = renewal_eligibility(invoice, user_id, customer_devices(user_id))
+                if issue:
+                    raise FinanceError(issue, 409)
+                available = {device["id"]: device for device in coverage}
                 if set(selected) != set(available):
                     raise FinanceError("Use an unused, fully paid Renewal invoice and select exactly all vehicles billed for renewal. Every renewal vehicle must still belong to this customer.", 409)
                 operation = {"id": str(uuid.uuid4()), "request_key": request_key, "state": "pending",
                     "invoice_id": invoice_id, "invoice_number": invoice["number"], "user_id": user_id,
-                    "renewal_quantity": len(selected), "device_ids": selected, "devices": [available[key] for key in selected],
-                    "previous_expiration_time": expected, "expiration_time": next_expiry(expected),
+                    "renewal_years": coverage[0]["renewal_years"], "vehicle_quantity": len(selected),
+                    "renewal_quantity": sum(len(device["entry_ids"]) for device in coverage),
+                    "device_ids": selected, "devices": [available[key] for key in selected],
+                    "previous_expiration_time": expected, "expiration_time": next_expiry(expected, coverage[0]["renewal_years"]),
                     "requested_at": now(), "actor": copy.deepcopy(g.finance_actor)}
                 invoice["renewal_extension"] = operation
                 audit(invoice, "profile_extension_requested", g.finance_actor, extension_id=operation["id"],
-                    device_ids=selected, previous_expiration_time=expected, expiration_time=operation["expiration_time"])
+                    device_ids=selected, renewal_years=operation["renewal_years"],
+                    renewal_entry_ids=[entry_id for device in coverage for entry_id in device["entry_ids"]],
+                    previous_expiration_time=expected, expiration_time=operation["expiration_time"])
             # The intent, immutable target date and vehicle snapshots are durable
             # before any remote write. Retries always use this same target date.
         target = operation["expiration_time"]
@@ -474,9 +492,11 @@ def extend_profile_expiry(user_id):
         if current_expiry != target:
             with store.transaction() as data:
                 invoice = get_invoice(data, invoice_id)
-                available = {device["id"] for device in eligible_devices(invoice, user_id, customer_devices(user_id))}
-                if set(selected) != set(available):
-                    raise FinanceError("Invoice payment or vehicle ownership changed. This pending extension requires reconciliation.", 409)
+                available = eligible_devices(invoice, user_id, customer_devices(user_id))
+                recorded = {device["id"]: set(device["entry_ids"]) for device in operation["devices"]}
+                current = {device["id"]: set(device["entry_ids"]) for device in available}
+                if set(selected) != set(current) or current != recorded:
+                    raise FinanceError("Invoice payment, renewal coverage or vehicle ownership changed. This pending extension requires reconciliation.", 409)
             updated = copy.deepcopy(account)
             updated["expirationTime"] = target
             try:
@@ -500,7 +520,8 @@ def extend_profile_expiry(user_id):
             operation.update(state="applied", applied_at=now(), verified_by=copy.deepcopy(g.finance_actor),
                 disabled=bool(confirmed.get("disabled")))
             audit(invoice, "profile_extended", g.finance_actor, extension_id=operation["id"],
-                device_ids=selected, previous_expiration_time=expected, expiration_time=target)
+                device_ids=selected, renewal_years=operation.get("renewal_years", 1),
+                previous_expiration_time=expected, expiration_time=target)
             result = copy.deepcopy(operation)
         return jsonify(extension=result)
 

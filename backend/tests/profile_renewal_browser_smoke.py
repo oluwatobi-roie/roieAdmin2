@@ -235,6 +235,38 @@ def main():
             expect(retry).to_have_count(0)
             assert fixture.account['expirationTime'] == '2022-02-28T12:34:56.000Z'
             assert fixture.put.call_count == 3
+            # Two separately billed annual subscriptions for the same vehicle
+            # become one selectable vehicle and a two-year account extension.
+            multi = fixture.issued_coverage({10: 2}, key='browser-two-years')
+            unequal = fixture.issued_coverage({10: 2, 11: 1}, key='browser-unequal')
+            page.goto('http://127.0.0.1:3108/search?user_id=42')
+            page.get_by_role('button', name='Extend Profile Expiry').click()
+            panel = page.get_by_role('region', name='Profile renewal')
+            select = panel.get_by_label('Paid renewal invoice')
+            expect(select.locator('option')).to_have_count(2)
+            expect(select).not_to_contain_text(unequal['number'])
+            panel.locator('summary').filter(has_text='Invoices not ready for renewal').click()
+            expect(panel.get_by_text('Renewal vehicles have different numbers', exact=False)).to_be_visible()
+            select.select_option(multi['id'])
+            expect(panel.get_by_role('checkbox')).to_have_count(1)
+            expect(panel.get_by_text('Coverage: 2 years per vehicle (2 annual subscriptions)', exact=True)).to_be_visible()
+            expect(panel.get_by_text('New expiry: 28 Feb 2024, 12:34 UTC', exact=True)).to_be_visible()
+            confirm_multi = panel.get_by_role('button', name='Confirm 2-year extension', exact=True)
+            expect(confirm_multi).to_be_disabled()
+            panel.get_by_role('checkbox', name='Corolla').check()
+            expect(confirm_multi).to_be_enabled()
+            for width in [320, 390, 768, 1440]:
+                page.set_viewport_size({'width': width, 'height': 844})
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), f'Multi-year overflow at {width}'
+            confirm_multi.click()
+            expect(panel.get_by_text('Profile extended to', exact=False)).to_be_visible()
+            expect(panel.get_by_text('Coverage: 2 years per vehicle | 2 annual subscriptions', exact=True)).to_be_visible()
+            assert fixture.account['expirationTime'] == '2024-02-28T12:34:56.000Z'
+            assert fixture.put.call_count == 4
+            panel.get_by_role('link', name=multi['number'], exact=True).click()
+            expect(page.get_by_text('Coverage: 2 years per vehicle | 2 annual subscriptions', exact=True)).to_be_visible()
+            page.get_by_role('link', name='View client profile', exact=True).click()
+            expect(page.get_by_role('heading', name='Ada', exact=True)).to_be_visible()
             page.get_by_role('button', name='Open search', exact=True).click()
             page.get_by_placeholder('e.g. GGE 173 XN or user@email.com').fill('device-only')
             page.get_by_role('button', name='Search', exact=True).click()
@@ -292,7 +324,7 @@ def main():
             page.screenshot(path=str(output / 'home-desktop.png'), animations='disabled')
             assert not errors, errors
             browser.close()
-            print('Browser checks passed: paid-only selection, required vehicles, old-expiry warning, responsive profile actions, long device details at 320/390/768/1440px, preserved renewal selections, profile/invoice audit, safe pending retry; no browser errors.')
+            print('Browser checks passed: two-year single-vehicle coverage, unequal-year explanation, paid-only selection, required vehicles, old-expiry warning, responsive profile actions, long device details at 320/390/768/1440px, preserved renewal selections, profile/invoice audit, safe pending retry; no browser errors.')
     finally:
         process.terminate()
         process.wait(timeout=15)

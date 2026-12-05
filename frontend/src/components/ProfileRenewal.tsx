@@ -17,7 +17,9 @@ export default function ProfileRenewal({ userId, onUpdated }: { userId: string; 
   const running = useRef(false);
   const invoice = options?.invoices.find(item => item.id === invoiceId);
   const pending = options?.history.some(item => item.state === 'pending');
-  const stillExpired = !!options?.proposed_expiration_time && new Date(options.proposed_expiration_time).getTime() <= Date.now();
+  const years = invoice?.renewal_years || 1;
+  const proposedExpiry = invoice?.proposed_expiration_time;
+  const stillExpired = !!proposedExpiry && new Date(proposedExpiry).getTime() <= Date.now();
 
   const load = useCallback(async () => {
     const result = await financeApi<RenewalOptions>(`customers/${userId}/renewal-options`);
@@ -55,7 +57,7 @@ export default function ProfileRenewal({ userId, onUpdated }: { userId: string; 
     }
   }
   return <section aria-label="Profile renewal" className="min-w-0 space-y-4 text-sm">
-      <p className="text-slate-600">Add one year to the existing expiry date using a fully paid Renewal invoice. This changes expiry for the whole account. Select every vehicle billed in the invoice&apos;s Renewal section. The selected count must match its renewal quantity.</p>
+      <p className="text-slate-600">Extend from the existing expiry using a fully paid Renewal invoice. Each annual Renewal entry adds one year for its vehicle. Select each vehicle once; all billed vehicles must have the same number of paid years because the account has one shared expiry.</p>
       {busy && <p role="status" className="text-blue-700">Checking renewal details...</p>}
       {error && <p role="alert" className="rounded-lg bg-red-50 p-3 text-red-800">{error}</p>}
       {message && <p role="status" className="rounded-lg bg-blue-50 p-3 text-blue-900">{message}</p>}
@@ -64,12 +66,18 @@ export default function ProfileRenewal({ userId, onUpdated }: { userId: string; 
         {options.unavailable_reason && <p className="text-amber-800">{options.unavailable_reason}</p>}
         {options.disabled && <p className="text-amber-800">This account is disabled. Extending its expiry will leave it disabled.</p>}
         {pending && <p className="text-amber-800">Resolve the pending extension in renewal history before starting another.</p>}
+        {!!options.ineligible_invoices?.length && <details className="rounded-xl border border-amber-200 bg-amber-50 p-3" open={!options.invoices.length}>
+          <summary className="cursor-pointer font-medium text-amber-900">Invoices not ready for renewal ({options.ineligible_invoices.length})</summary>
+          <ul className="mt-3 space-y-3">{options.ineligible_invoices.map(item => <li key={item.id} className="break-words text-amber-950">
+            <a className="font-semibold underline" href={`/finance?invoice=${item.id}`}>{item.number}</a>: {item.reason}
+          </li>)}</ul>
+        </details>}
         {!pending && options.proposed_expiration_time && <>
-          {!options.invoices.length ? <p className="text-slate-600">No unused, fully paid Renewal invoice has its full vehicle list linked to this account. <a href={`/finance?new=1&user_id=${userId}`} className="text-blue-700 underline">Create a renewal invoice</a>, then record full payment.</p> : <>
+          {!options.invoices.length ? <p className="text-slate-600">No unused, fully paid Renewal invoice is ready to extend this profile. Review any reasons above. <a href={`/finance?new=1&user_id=${userId}`} className="text-blue-700 underline">Create a renewal invoice</a>, then record full payment.</p> : <>
             <label className="block space-y-1 font-medium">Paid renewal invoice
               <select className="block w-full rounded-lg border border-slate-300 bg-white p-3" disabled={busy} value={invoiceId} onChange={event => { setInvoiceId(event.target.value); setDeviceIds([]); requestKey.current = ''; }}>
                 <option value="">Select an invoice</option>
-                {options.invoices.map(item => <option key={item.id} value={item.id}>{item.number} | {item.devices.length} renewal vehicles</option>)}
+                {options.invoices.map(item => <option key={item.id} value={item.id}>{item.number} | {item.devices.length} vehicles | {item.renewal_years} {item.renewal_years === 1 ? 'year' : 'years'}</option>)}
               </select>
             </label>
             {invoice && <fieldset disabled={busy} className="min-w-0 space-y-3">
@@ -79,16 +87,17 @@ export default function ProfileRenewal({ userId, onUpdated }: { userId: string; 
               <div className="max-h-64 space-y-2 overflow-y-auto rounded-xl border border-slate-200 p-3">
                 {invoice.devices.map(device => <label key={device.id} className="flex items-start gap-3 rounded-lg p-2 hover:bg-blue-50">
                   <input className="mt-1 h-4 w-4 accent-blue-700" type="checkbox" checked={deviceIds.includes(device.id)} onChange={event => { setDeviceIds(previous => event.target.checked ? [...previous, device.id] : previous.filter(id => id !== device.id)); requestKey.current = ''; }} />
-                  <span className="min-w-0 break-words">{device.name}<span className="block text-xs text-slate-500">{device.imei || `ID ${device.id}`}</span></span>
+                  <span className="min-w-0 break-words">{device.name}<span className="block text-xs text-slate-500">{device.imei || `ID ${device.id}`} | {device.renewal_years} {device.renewal_years === 1 ? 'year' : 'years'}</span></span>
                 </label>)}
               </div>
               <p className="text-slate-600">{deviceIds.length} of {invoice.devices.length} vehicles selected. This invoice can extend the profile only once.</p>
               <div className="rounded-xl bg-blue-50 p-4 text-blue-950">
-                <p>Current expiry: {expiryLabel(options.expiration_time)}</p>
-                <p className="mt-1 font-semibold">New expiry: {expiryLabel(options.proposed_expiration_time)}</p>
+                <p className="font-semibold">Coverage: {years} {years === 1 ? 'year' : 'years'} per vehicle ({invoice.renewal_quantity} annual subscriptions)</p>
+                <p className="mt-1">Current expiry: {expiryLabel(options.expiration_time)}</p>
+                <p className="mt-1 font-semibold">New expiry: {expiryLabel(proposedExpiry || null)}</p>
               </div>
-              {stillExpired && <p className="rounded-lg bg-amber-50 p-3 text-amber-900">The profile will still be expired after this one-year extension because renewal starts from the old expiry date.</p>}
-              <button type="button" className={button} disabled={busy || deviceIds.length !== invoice.devices.length} onClick={() => void extend()}>Confirm one-year extension</button>
+              {stillExpired && <p className="rounded-lg bg-amber-50 p-3 text-amber-900">The profile will still be expired after this extension because renewal starts from the old expiry date.</p>}
+              <button type="button" className={button} disabled={busy || deviceIds.length !== invoice.devices.length} onClick={() => void extend()}>{years === 1 ? 'Confirm one-year extension' : `Confirm ${years}-year extension`}</button>
             </fieldset>}
           </>}
         </>}

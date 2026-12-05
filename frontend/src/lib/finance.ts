@@ -114,7 +114,8 @@ export function readProof(file: File): Promise<ProofInput> {
 export type ProfileExtension = {
   id: string; request_key: string; state: 'pending' | 'applied';
   invoice_id: string; invoice_number: string; user_id: number;
-  device_ids: number[]; devices: (Device & { entry_ids: string[] })[];
+  renewal_years?: number; renewal_quantity?: number; vehicle_quantity?: number;
+  device_ids: number[]; devices: (Device & { entry_ids: string[]; renewal_years?: number })[];
   previous_expiration_time: string; expiration_time: string;
   requested_at: string; applied_at?: string; disabled?: boolean;
   actor: { id: number; name: string }; verified_by?: { id: number; name: string };
@@ -122,7 +123,9 @@ export type ProfileExtension = {
 export type RenewalOptions = {
   expiration_time: string | null; proposed_expiration_time: string | null;
   disabled: boolean; unavailable_reason: string | null;
-  invoices: { id: string; number: string; revision: number; devices: Device[] }[];
+  invoices: { id: string; number: string; revision: number; devices: (Device & { renewal_years: number; entry_ids: string[] })[];
+    renewal_years: number; renewal_quantity: number; proposed_expiration_time: string }[];
+  ineligible_invoices?: { id: string; number: string; reason: string }[];
   history: ProfileExtension[];
 };
 

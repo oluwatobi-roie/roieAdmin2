@@ -22,34 +22,56 @@ def canonical_expiry(value):
     return expiry_date(value).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def next_expiry(value):
+def next_expiry(value, years=1):
     previous = expiry_date(value)
+    if type(years) is not int or years < 1 or previous.year + years > 9999:
+        raise FinanceError("The profile expiry cannot be extended further.", 409)
     try:
-        renewed = previous.replace(year=previous.year + 1)
+        renewed = previous.replace(year=previous.year + years)
     except ValueError:
-        if previous.month != 2 or previous.day != 29:
-            raise FinanceError("The profile expiry cannot be extended further.", 409)
-        renewed = previous.replace(year=previous.year + 1, day=28)
+        # A calendar anniversary on February 29 becomes February 28 only when
+        # the target year is not a leap year.
+        renewed = previous.replace(year=previous.year + years, day=28)
     return renewed.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def eligible_devices(invoice, user_id, owned_devices):
-    view = invoice_view(invoice)
-    if (invoice["customer"].get("traccar_user_id") != user_id or invoice["status"] != "issued"
-            or view["payment_status"] != "paid" or view["paid_minor"] <= 0):
-        return []
-    owned = {device["id"] for device in owned_devices}
-    devices = {}
+def renewal_eligibility(invoice, user_id, owned_devices):
+    """One positive Renewal entry is one annual subscription for its vehicle.
+
+    Account expiry is shared: all billed vehicles must have equal coverage.
+    Keep every entry ID so repeated vehicles represent auditable years, rather
+    than silently discarding paid subscriptions or adding years across a fleet.
+    """
     renewals = [entry for entry in invoice["entries"] if entry["category"] == "renewal"]
+    if invoice["customer"].get("traccar_user_id") != user_id or not renewals:
+        return [], None
+    if invoice["status"] != "issued":
+        return [], "The Renewal invoice must be finalized and not cancelled."
+    view = invoice_view(invoice)
+    if view["payment_status"] != "paid" or view["paid_minor"] <= 0:
+        return [], "Record full payment for this invoice before extending the profile."
+    owned = {device["id"] for device in owned_devices}
+    devices, entry_ids = {}, set()
     for entry in renewals:
         device = entry.get("device")
-        # Each invoice entry bills one vehicle. Do not silently shrink a paid
-        # quantity when a vehicle is missing, unlinked, or billed twice.
-        if (entry["total_minor"] <= 0 or not device or device["id"] not in owned
-                or device["id"] in devices):
-            return []
-        devices[device["id"]] = {**device, "entry_ids": [entry["id"]]}
-    return list(devices.values())
+        if entry["total_minor"] <= 0:
+            return [], "Every Renewal subscription must have a positive amount."
+        if not device or device["id"] not in owned:
+            return [], "Every Renewal vehicle must be linked and still belong to this customer."
+        if not entry.get("id") or entry["id"] in entry_ids:
+            return [], "Renewal entries have missing or repeated audit IDs. Review this invoice."
+        entry_ids.add(entry["id"])
+        coverage = devices.setdefault(device["id"], {**device, "entry_ids": [], "renewal_years": 0})
+        coverage["entry_ids"].append(entry["id"])
+        coverage["renewal_years"] += 1
+    if len({device["renewal_years"] for device in devices.values()}) != 1:
+        return [], ("Renewal vehicles have different numbers of annual subscriptions. "
+                    "This profile has one shared expiry; each billed vehicle must have the same number of years. Review the invoice.")
+    return list(devices.values()), None
+
+
+def eligible_devices(invoice, user_id, owned_devices):
+    return renewal_eligibility(invoice, user_id, owned_devices)[0]
 
 
 @contextmanager

@@ -52,12 +52,9 @@ node_modules/
 __pycache__/
 *.pyc
 
-DEPLOYMENT.md
-FINANCE.md
-FINANCE_EMAIL.md
-SECURITY_FIX_SUMMARY.md
-Tools/*
 
+Tools/*
+docs/*
 # Local invoice ledger and test environment
 backend/data/
 .finance-test-venv/
